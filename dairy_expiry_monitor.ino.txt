@@ -1,0 +1,264 @@
+/*
+ *  Modified for Dairy Products Expiry Detection with Gas Sensor
+ */
+#include <ESP8266WiFi.h>
+#define SS_PIN D4  //D2
+#define RST_PIN D3 //D1
+#include <LiquidCrystal_I2C.h>
+// LCD
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+#include <SPI.h>
+#include <MFRC522.h>
+
+// WiFi credentials
+const char* ssid = "iot9";
+const char* password = "123456789";
+
+#define RELAYPIN D0
+#define BUZZER_PIN D1
+#define GAS_SENSOR_PIN A0
+
+MFRC522 mfrc522(SS_PIN, RST_PIN);   // Create MFRC522 instance.
+
+// Dairy product database structure
+struct DairyProduct {
+  String uid;
+  String productName;
+  String expiryDate;
+  int shelfLife; // days
+};
+
+// Sample dairy products database
+DairyProduct dairyDB[] = {
+  {"8C A6 10 05", "Milk Packet", "See Expiry Status", 7},
+  {"C6 22 08 02", "Yogurt", "See Expiry Status", 14},
+  {"BC DA C1 01", "Cheese", "See Expiry Status", 30},
+  {"A1 B2 C3 D4", "Butter", "See Expiry Status", 21}
+};
+
+const int dairyDBSize = 4;
+
+int gasThreshold = 600; // Adjust based on your gas sensor calibration
+bool spoilageDetected = false;
+String gasStatus = "Normal";
+String lastDetectedProduct = "None";
+String expiryStatus = "No product scanned";
+
+WiFiServer server(80);
+
+void setup() 
+{
+  Serial.begin(9600);
+  SPI.begin();
+  mfrc522.PCD_Init();
+  
+  // Initialize pins
+  pinMode(RELAYPIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(GAS_SENSOR_PIN, INPUT);
+  
+  digitalWrite(RELAYPIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // WiFi connection
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected");
+  server.begin();
+  Serial.println("Server started at IP:");
+  Serial.println(WiFi.localIP());
+
+  // LCD initialization
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0); lcd.print("DAIRY EXPIRY  ");
+  lcd.setCursor(0, 1); lcd.print("MONITOR SYSTEM");
+  delay(2000);
+  lcd.clear();
+}
+
+void loop() 
+{
+  // Check gas sensor for spoilage detection
+  checkGasSensor();
+  
+  // Look for new RFID cards
+  if (mfrc522.PICC_IsNewCardPresent() && mfrc522.PICC_ReadCardSerial()) 
+  {
+    processRFID();
+  }
+  
+  serveWebPage();
+  delay(500);
+}
+
+void checkGasSensor() {
+  int gasValue = analogRead(GAS_SENSOR_PIN);
+  Serial.print("Gas Sensor Value: ");
+  Serial.println(gasValue);
+  
+  if (gasValue > gasThreshold) {
+    spoilageDetected = true;
+    gasStatus = "SPOILAGE DETECTED!";
+    digitalWrite(BUZZER_PIN, HIGH);
+    digitalWrite(RELAYPIN, HIGH); // Alert relay
+    
+    // Display warning on LCD
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("SPOILAGE ALERT!");
+    lcd.setCursor(0, 1);
+    lcd.print("Gas Level: " + String(gasValue));
+    
+  } else {
+    spoilageDetected = false;
+    gasStatus = "Normal";
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(RELAYPIN, LOW);
+  }
+}
+
+void processRFID() {
+  // Get UID
+  String content = "";
+  for (byte i = 0; i < mfrc522.uid.size; i++) {
+    content.concat(String(mfrc522.uid.uidByte[i] < 0x10 ? " 0" : " "));
+    content.concat(String(mfrc522.uid.uidByte[i], HEX));
+  }
+  content.toUpperCase();
+  content.trim();
+  
+  Serial.print("Detected UID: ");
+  Serial.println(content);
+
+  // Find product in database
+  bool productFound = false;
+  for (int i = 0; i < dairyDBSize; i++) {
+    if (content.equals(dairyDB[i].uid)) {
+      productFound = true;
+      lastDetectedProduct = dairyDB[i].productName;
+      checkExpiryStatus(dairyDB[i]);
+      break;
+    }
+  }
+  
+  if (!productFound) {
+    lastDetectedProduct = "Unknown Product";
+    expiryStatus = "Product not in database";
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("UNKNOWN ITEM");
+    lcd.setCursor(0, 1);
+    lcd.print("Check Database");
+  }
+}
+
+void checkExpiryStatus(DairyProduct product) {
+  // Simple expiry check (you can implement real date comparison)
+  String status = "";
+  int daysRemaining = calculateDaysRemaining(product.expiryDate);
+  
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(product.productName);
+  
+  if (daysRemaining <= 0) {
+    status = "EXPIRED! DO NOT USE";
+    digitalWrite(BUZZER_PIN, HIGH);
+    digitalWrite(RELAYPIN, HIGH);
+  } else if (daysRemaining <= 2) {
+    status = "Expires in " + String(daysRemaining) + " days!";
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(1000);
+    digitalWrite(BUZZER_PIN, LOW);
+  } else if (daysRemaining <= 5) {
+    status = "Expires in " + String(daysRemaining) + " days";
+    // Brief alert
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(500);
+    digitalWrite(BUZZER_PIN, LOW);
+  } else {
+    status = "Fresh - " + String(daysRemaining) + " days left";
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(RELAYPIN, LOW);
+  }
+  
+  expiryStatus = status;
+  lcd.setCursor(0, 1);
+  lcd.print(status);
+  
+  Serial.println("Product: " + product.productName);
+  Serial.println("Expiry: " + product.expiryDate);
+  Serial.println("Status: " + status);
+}
+
+int calculateDaysRemaining(String expiryDate) {
+  // Simple implementation - replace with real date calculation
+  // For now, returns random days for demonstration
+  return random(0, 10);
+}
+
+void serveWebPage() {
+  WiFiClient client = server.available();
+  if (!client) return;
+  
+  String html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n";
+  html += "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
+  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+  html += "<meta http-equiv='refresh' content='3'>";
+  html += "<title>Dairy Products Expiry Monitoring</title>";
+  html += "<style>";
+  html += "body { font-family: Arial; background: #f0f8ff; padding: 20px; }";
+  html += "h1 { text-align: center; color: #2e8b57; }";
+  html += ".container { max-width: 800px; margin: 0 auto; }";
+  html += ".card { background: white; padding: 20px; margin: 10px 0; border-radius: 10px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }";
+  html += ".alert { background: #ff6b6b; color: white; padding: 15px; border-radius: 5px; }";
+  html += ".normal { background: #90ee90; padding: 15px; border-radius: 5px; }";
+  html += ".warning { background: #ffd700; padding: 15px; border-radius: 5px; }";
+  html += "table { width: 100%; border-collapse: collapse; margin: 10px 0; }";
+  html += "th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; }";
+  html += "th { background-color: #2e8b57; color: white; }";
+  html += "</style></head><body>";
+  html += "<div class='container'>";
+  html += "<h1>Dairy Products Expiry Monitoring System</h1>";
+  
+  // Gas Sensor Status
+  html += "<div class='card'>";
+  html += "<h2>Gas Sensor Status</h2>";
+  if (spoilageDetected) {
+    html += "<div class='alert'><strong>ALERT: </strong>" + gasStatus + "</div>";
+  } else {
+    html += "<div class='normal'><strong>Status: </strong>" + gasStatus + "</div>";
+  }
+  html += "</div>";
+  
+  // Product Information
+  html += "<div class='card'>";
+  html += "<h2>Product Information</h2>";
+  html += "<table>";
+  html += "<tr><th>Parameter</th><th>Value</th></tr>";
+  html += "<tr><td>Last Detected Product</td><td>" + lastDetectedProduct + "</td></tr>";
+  html += "<tr><td>Expiry Status</td><td>" + expiryStatus + "</td></tr>";
+  html += "<tr><td>Buzzer Status</td><td>" + String(spoilageDetected ? "ON - ALERT" : "OFF - Normal") + "</td></tr>";
+  html += "</table>";
+  html += "</div>";
+  
+  // Product Database
+  html += "<div class='card'>";
+  html += "<h2>Registered Dairy Products</h2>";
+  html += "<table>";
+  html += "<tr><th>Product Name</th><th>Expiry Date</th><th>Shelf Life (days)</th></tr>";
+  for (int i = 0; i < dairyDBSize; i++) {
+    html += "<tr><td>" + dairyDB[i].productName + "</td><td>" + dairyDB[i].expiryDate + "</td><td>" + String(dairyDB[i].shelfLife) + "</td></tr>";
+  }
+  html += "</table>";
+  html += "</div>";
+  
+  html += "</div></body></html>";
+
+  client.print(html);
+  delay(100);
+}
